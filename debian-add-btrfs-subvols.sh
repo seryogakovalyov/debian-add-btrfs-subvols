@@ -2,18 +2,18 @@
 #
 # debian-add-btrfs-subvols.sh
 #
-# Создаёт на btrfs отдельные сабволумы @home, @cache, @log,
-# переносит в них данные из /home, /var/cache, /var/log
-# и прописывает их в /etc/fstab.
+# Creates separate Btrfs subvolumes @home, @cache, and @log,
+# copies data from /home, /var/cache, and /var/log into them,
+# and adds their mount entries to /etc/fstab.
 #
-# Рекомендуемый запуск (без live USB):
-#   0. Установить rsync и btrfs-progs, сделать внешний бэкап.
-#   1. Перезагрузиться, в GRUB нажать e и добавить к строке linux:  rw init=/bin/bash
+# Recommended procedure (without a live USB)
+#   0. Install rsync and btrfs-progs and make an external backup.
+#   1. Reboot, press e in GRUB, and append rw init=/bin/bash to the linux line.
 #   2. bash /root/debian-add-btrfs-subvols.sh
 #   3. sync; reboot -f
-#   4. после загрузки и проверки данных: sudo bash /root/debian-add-btrfs-subvols.sh --clean-old
+#   4. After rebooting and verifying your data, run sudo bash /root/debian-add-btrfs-subvols.sh --clean-old
 #
-# На работающей системе:
+# To run on a live system:
 #   sudo bash /root/debian-add-btrfs-subvols.sh --online
 #
 set -euo pipefail
@@ -54,20 +54,20 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Сабволумы:        ${SUBVOLS[*]}
-Точки монтирования: ${MOUNTS[*]}
+Subvolumes:   ${SUBVOLS[*]}
+Mount points: ${MOUNTS[*]}
 
 Options:
-  --online          разрешить запуск на работающей системе (риск изменения данных)
-  --resume          разрешить перезапись существующих несмонтированных сабволумов
-                    (только для продолжения прерванной миграции)
-  -y, --yes         не задавать вопросов
-  --clean-old       удалить старые скрытые копии из корневого сабволума
-                    (запускать ТОЛЬКО после успешной перезагрузки)
-  --nofail          добавить nofail в fstab (страховка при удалённом доступе)
-  --compress=OPTS   добавить compress=OPTS (например: --compress=zstd:3)
-  --snapshot        сделать read-only снимок корневого сабволума перед изменениями
-  -h, --help        эта справка
+  --online          allow migration on a running system (files may change)
+  --resume          allow overwriting existing unmounted subvolumes
+                    (only to resume an interrupted migration)
+  -y, --yes         skip confirmation prompts
+  --clean-old       delete the hidden original copies from the root subvolume
+                    (run only after rebooting and verifying the data)
+  --nofail          add nofail to fstab so boot can continue if a mount fails
+  --compress=OPTS   add compress=OPTS (for example, --compress=zstd:3)
+  --snapshot        create a read-only root subvolume snapshot before changes
+  -h, --help        show this help
 EOF
 }
 
@@ -75,20 +75,20 @@ stop_logs() {
   if [ "$SYSTEMD_ACTIVE" != 1 ] || [ "$LOG_STOPPED" = 1 ]; then
     return 0
   fi
-  info "останавливаю journald/rsyslog на время копирования /var/log"
+  info "Stopping journald and rsyslog while copying /var/log"
   local unit
   for unit in systemd-journald.socket systemd-journald-dev-log.socket systemd-journald-audit.socket systemd-journald.service rsyslog.service; do
     if systemctl is-active --quiet "$unit"; then ACTIVE_LOG_UNITS+=("$unit"); fi
   done
   LOG_STOPPED=1
   if [ "${#ACTIVE_LOG_UNITS[@]}" -gt 0 ]; then
-    systemctl stop "${ACTIVE_LOG_UNITS[@]}" || warn "не все службы логирования остановлены"
+    systemctl stop "${ACTIVE_LOG_UNITS[@]}" || warn "Some logging units could not be stopped"
   fi
 }
 
 start_logs() {
   if [ "$LOG_STOPPED" = 1 ] && [ "${#ACTIVE_LOG_UNITS[@]}" -gt 0 ]; then
-    systemctl start "${ACTIVE_LOG_UNITS[@]}" || warn "проверь службы логирования"
+    systemctl start "${ACTIVE_LOG_UNITS[@]}" || warn "Check that the logging units restarted"
   fi
   LOG_STOPPED=0
 }
@@ -97,16 +97,16 @@ cleanup() {
   local m
   for m in "${CLEANUP_MOUNTS[@]}"; do
     if mountpoint -q "$m"; then
-      umount "$m" || warn "не удалось размонтировать $m; оставляю как есть"
+      umount "$m" || warn "Could not unmount $m"
     fi
     if ! mountpoint -q "$m"; then
       rmdir -- "$m" 2>/dev/null || true
     fi
   done
   if [ -n "$TOP" ] && mountpoint -q "$TOP"; then
-    umount "$TOP" || warn "не удалось размонтировать $TOP"
+    umount "$TOP" || warn "Could not unmount $TOP"
   fi
-  # Никогда не удаляем временные каталоги рекурсивно.
+  # Remove temporary directories only when they are empty.
   if [ -n "$WORK" ]; then rmdir -- "$WORK" 2>/dev/null || true; fi
   if [ -n "$TOP" ] && ! mountpoint -q "$TOP"; then
     rmdir -- "$TOP" 2>/dev/null || true
@@ -124,7 +124,7 @@ ensure_proc() {
 }
 
 try_remount_rw() {
-  mount -o remount,rw / || die "не удалось перемонтировать корень в rw"
+  mount -o remount,rw / || die "Could not remount the root filesystem read-write"
 }
 
 detect_systemd() {
@@ -138,17 +138,17 @@ get_root_info() {
   local fstype
   fstype=$(findmnt -no FSTYPE / || true)
   if [ "$fstype" != "btrfs" ]; then
-    die "корень не на btrfs (${fstype:-unknown})"
+    die "The root filesystem is not Btrfs (${fstype:-unknown})"
   fi
 
   DEV=$(findmnt -no SOURCE / || true)
   DEV=${DEV%%\[*}
   FSROOT=$(findmnt -no FSROOT / || true)
-  [ -n "$DEV" ]    || die "не удалось определить устройство корня"
-  [ -n "$FSROOT" ] || die "не удалось определить subvol корня"
+  [ -n "$DEV" ]    || die "Could not identify the root device"
+  [ -n "$FSROOT" ] || die "Could not identify the root subvolume"
 
   if [ "$FSROOT" = "/" ]; then
-    die "корень смонтирован с top-level subvol (FSROOT=/), скрипт не подходит"
+    die "Root is mounted from the Btrfs top level (FSROOT=/). A separate root subvolume is required."
   fi
 
   ROOTSUB=${FSROOT#/}
@@ -156,40 +156,40 @@ get_root_info() {
   if [ -z "$UUID" ]; then
     UUID=$(blkid -s UUID -o value "$DEV" || true)
   fi
-  [ -n "$UUID" ] || die "не удалось определить UUID файловой системы"
+  [ -n "$UUID" ] || die "Could not identify the filesystem UUID"
 }
 
 mount_top() {
-  TOP=$(mktemp -d /mnt/btrfs-top.XXXXXX) || die "mktemp не сработал"
-  mount -o subvolid=5 "$DEV" "$TOP" || die "не удалось смонтировать top-level (subvolid=5)"
+  TOP=$(mktemp -d /mnt/btrfs-top.XXXXXX) || die "Could not create a temporary directory"
+  mount -o subvolid=5 "$DEV" "$TOP" || die "Could not mount the Btrfs top level (subvolid=5)"
   if [ ! -d "$TOP/$ROOTSUB" ]; then
-    die "на top-level нет каталога $ROOTSUB"
+    die "Directory $ROOTSUB is missing from the Btrfs top level"
   fi
   if ! btrfs subvolume show "$TOP/$ROOTSUB" >/dev/null 2>&1; then
-    die "$ROOTSUB не является btrfs-сабволумом"
+    die "$ROOTSUB is not a Btrfs subvolume"
   fi
 }
 
-# Отказываемся от вложенных mountpoints и сабволумов: их перенос
-# требует отдельного решения. Проверяем также симлинки в пути.
+# Nested mounts and subvolumes require a separate migration procedure.
+# Reject paths that contain symlinks as well.
 check_tree() {
   local src=$1 nested mounts
-  [ -d "$src" ] && [ "$(realpath -e -- "$src")" = "$src" ] || die "необычный путь: $src"
+  [ -d "$src" ] && [ "$(realpath -e -- "$src")" = "$src" ] || die "Unexpected directory path: $src"
   mounts=$(findmnt -rn -o TARGET)
   if printf '%s\n' "$mounts" | awk -v p="$src/" 'index($0,p)==1 {found=1} END {exit !found}'; then
-    die "вложенная точка монтирования в $src"
+    die "Nested mount point in $src"
   fi
-  nested=$(find "$src" -xdev -mindepth 1 -type d -inum 256 -print -quit) || die "ошибка проверки $src"
-  [ -z "$nested" ] || die "вложенный сабволум: $nested"
+  nested=$(find "$src" -xdev -mindepth 1 -type d -inum 256 -print -quit) || die "Could not check $src"
+  [ -z "$nested" ] || die "Nested subvolume: $nested"
 }
 
 copy_tree() {
   local src=$1 dst=$2 rc=0
   rsync -aHAXx --numeric-ids --info=progress2 --delete-delay "$src/" "$dst/" || rc=$?
   if [ "$rc" -eq 24 ] && [ "$ALLOW_ONLINE" = 1 ]; then
-    warn "rsync: файлы исчезли во время копирования; возможна неполная копия"
+    warn "Files vanished during rsync. The copy may be incomplete."
   elif [ "$rc" -ne 0 ]; then
-    die "rsync завершился с кодом $rc"
+    die "rsync exited with status $rc"
   fi
 }
 
@@ -204,9 +204,9 @@ space_check() {
     need=$((need + ${size:-0}))
   done
   avail=$(df -B1 --output=avail / | tail -n1 | tr -d ' ')
-  info "нужно места: $need байт, свободно: $avail байт"
+  info "Required space: $need bytes, available space: $avail bytes"
   if [ "$need" -gt "$avail" ]; then
-    die "недостаточно свободного места"
+    die "Insufficient free space"
   fi
 }
 
@@ -216,7 +216,7 @@ update_fstab() {
   ts=$(date +%Y%m%d-%H%M%S)
   backup="/etc/fstab.bak.$ts"
   cp -a "$fstab" "$backup"
-  info "бэкап fstab: $backup"
+  info "fstab backup: $backup"
 
   tmp=$(mktemp /etc/.fstab.subvols.XXXXXX)
   FSTAB_TMP=$tmp
@@ -252,7 +252,7 @@ update_fstab() {
 
   chown --reference="$fstab" "$tmp"
   chmod --reference="$fstab" "$tmp"
-  findmnt --verify --tab-file "$tmp" || die "проверка нового fstab не прошла; исходный файл сохранён"
+  findmnt --verify --tab-file "$tmp" || die "The new fstab failed verification. The original file is still in place."
   sync -f "$tmp"
   mv -T -- "$tmp" "$fstab"
   FSTAB_TMP=""
@@ -263,32 +263,32 @@ update_fstab() {
 main_setup() {
   if [ "$SYSTEMD_ACTIVE" = 1 ] && [ "$ALLOW_ONLINE" = 0 ]; then
     cat >&2 <<EOF
-ERROR: systemd активен, система работает.
+ERROR: The system is running under systemd.
 
-Скрипт копирует /var/log и /home "на ходу". Для свежей системы это обычно
-не страшно, но правильнее загрузиться в минимальный шелл:
-  GRUB -> e -> в конец строки linux добавить: rw init=/bin/bash -> Ctrl+X
-и запустить скрипт там.
+Files in /var/log and /home can change while the script copies them.
+For a consistent copy, boot into a minimal shell.
+  In GRUB, press e, append rw init=/bin/bash to the linux line, and press Ctrl+X.
+Run the script from that shell.
 
-Если всё же нужно на живой системе, добавь --online
+To proceed on a running system, pass --online.
 EOF
     exit 1
   fi
 
   if [ "$SYSTEMD_ACTIVE" = 1 ]; then
     if pgrep -x apt >/dev/null 2>&1 || pgrep -x apt-get >/dev/null 2>&1 || pgrep -x dpkg >/dev/null 2>&1; then
-      die "apt/dpkg сейчас работает, дождись завершения"
+      die "Wait for apt or dpkg to finish"
     fi
   fi
 
   get_root_info
   mount_top
 
-  info "устройство: $DEV"
-  info "корневой сабволум: $ROOTSUB (UUID $UUID)"
-  info "создаём/используем: ${SUBVOLS[*]}"
+  info "Device: $DEV"
+  info "Root subvolume: $ROOTSUB (UUID $UUID)"
+  info "Destination subvolumes: ${SUBVOLS[*]}"
 
-  command -v rsync >/dev/null || die "установи rsync до миграции: apt install rsync"
+  command -v rsync >/dev/null || die "Install rsync before migrating with apt install rsync"
   local i mp name fsroot
   for i in "${!MOUNTS[@]}"; do
     mp=${MOUNTS[$i]}
@@ -296,19 +296,19 @@ EOF
     if mountpoint -q "$mp"; then
       fsroot=$(findmnt -no FSROOT -M "$mp" 2>/dev/null || true)
       if [ "$fsroot" = "/$name" ] && [ "$(findmnt -no UUID -M "$mp")" = "$UUID" ]; then
-        info "$mp уже смонтирован как $name — перенос пропускаю"
+        info "$mp is already mounted as $name. Skipping the copy."
         ALREADY[$i]=1
       else
-        die "$mp уже является точкой монтирования ($fsroot), это не $name"
+        die "$mp is already a mount point ($fsroot). Expected /$name."
       fi
     else
       if findmnt --fstab -rn -M "$mp" >/dev/null 2>&1 && [ "$RESUME" != 1 ]; then
-        die "$mp уже указан в fstab; проверь конфигурацию"
+        die "$mp already has an fstab entry. Check the configuration."
       fi
       check_tree "$mp"
-      [ "$(stat -c %i "$mp")" != 256 ] || die "$mp уже является сабволумом"
+      [ "$(stat -c %i "$mp")" != 256 ] || die "$mp is already a subvolume"
       if [ -e "$TOP/$name" ] && [ "$RESUME" != 1 ]; then
-        die "$name уже существует; проверь данные, для прерванной миграции используй --resume"
+        die "$name already exists. Check its data before using --resume for an interrupted migration."
       fi
     fi
   done
@@ -316,21 +316,21 @@ EOF
   space_check
 
   echo
-  info "план:"
+  info "Migration plan:"
   for i in "${!MOUNTS[@]}"; do
     if [ "${ALREADY[$i]}" = 1 ]; then
-      printf '    %-12s уже смонтирован\n' "${MOUNTS[$i]}"
+      printf '    %-12s already mounted\n' "${MOUNTS[$i]}"
     else
-      printf '    %-12s -> %-7s (копия + fstab)\n' "${MOUNTS[$i]}" "${SUBVOLS[$i]}"
+      printf '    %-12s -> %-7s (copy + fstab)\n' "${MOUNTS[$i]}" "${SUBVOLS[$i]}"
     fi
   done
   echo
 
   if [ "$ASSUME_YES" = 0 ]; then
     local answer
-    read -r -p "Продолжить? напиши yes: " answer
+    read -r -p "Continue? Type yes: " answer
     if [ "$answer" != "yes" ]; then
-      info "отменено"
+      info "Migration cancelled"
       exit 1
     fi
   fi
@@ -339,14 +339,14 @@ EOF
     local snap
     snap="$TOP/$ROOTSUB-before-subvols-$(date +%Y%m%d-%H%M%S)"
     btrfs subvolume snapshot -r "$TOP/$ROOTSUB" "$snap"
-    info "снимок: $snap"
+    info "Snapshot: $snap"
   fi
 
   if [ "${ALREADY[2]}" = 0 ]; then
     stop_logs
   fi
 
-  WORK=$(mktemp -d /mnt/btrfs-work.XXXXXX) || die "mktemp не сработал"
+  WORK=$(mktemp -d /mnt/btrfs-work.XXXXXX) || die "Could not create a temporary directory"
 
   for i in "${!MOUNTS[@]}"; do
     name=${SUBVOLS[$i]}
@@ -357,13 +357,13 @@ EOF
     fi
 
     if btrfs subvolume show "$TOP/$name" >/dev/null 2>&1; then
-      info "сабволум $name уже существует"
+      info "Subvolume $name already exists"
     else
       if [ -e "$TOP/$name" ]; then
-        die "$TOP/$name уже существует, но это не btrfs-сабволум"
+        die "$TOP/$name already exists and is not a Btrfs subvolume"
       fi
       btrfs subvolume create "$TOP/$name"
-      info "создан $name"
+      info "Created $name"
     fi
 
     local dst
@@ -374,16 +374,16 @@ EOF
     check_tree "$dst"
 
     if [ -n "$(ls -A "$dst")" ]; then
-      info "$name уже содержит данные — досинхронизирую"
+      info "$name contains data. Synchronizing it with the source."
     fi
-    info "копирую $mp -> $name"
+    info "Copying $mp to $name"
     if [ "$mp" = "/home" ] && [ "$SYSTEMD_ACTIVE" = 1 ]; then
-      warn "в /home могут быть активные сессии/открытые БД — лучше закрыть их"
+      warn "Close active sessions and databases that may be writing to /home"
     fi
     copy_tree "$mp" "$dst"
   done
 
-  # Финальный проход непосредственно перед фиксацией fstab.
+  # Run a final synchronization immediately before updating fstab.
   for i in "${!MOUNTS[@]}"; do
     [ "${ALREADY[$i]}" = 0 ] || continue
     name=${SUBVOLS[$i]}
@@ -393,15 +393,15 @@ EOF
   update_fstab
 
   echo
-  info "готово. fstab обновлён."
+  info "Migration copy complete. fstab updated."
   cat <<EOF
 
-Дальше:
-  1) перезагрузиться:  reboot          (из init=/bin/bash: sync; reboot -f)
-  2) проверить:        findmnt -t btrfs
-  3) после успешной загрузки удалить старые скрытые копии:
+Next steps
+  1) Reboot with reboot (from init=/bin/bash, run sync followed by reboot -f).
+  2) Check the mounts with findmnt -t btrfs and verify your data.
+  3) After verification, remove the hidden original copies:
        sudo bash "$SELF" --clean-old
-  4) до перезагрузки не запускай apt/dpkg.
+  4) Wait until after rebooting to run apt or dpkg.
 EOF
 }
 
@@ -409,57 +409,57 @@ main_clean() {
   get_root_info
   mount_top
 
-  info "чищу старые скрытые копии внутри $ROOTSUB"
+  info "Cleaning up hidden original copies in $ROOTSUB"
   local i mp name fsroot old answer
   for i in "${!MOUNTS[@]}"; do
     mp=${MOUNTS[$i]}
     name=${SUBVOLS[$i]}
 
     if ! mountpoint -q "$mp"; then
-      warn "$mp не смонтирован — пропускаю"
+      warn "Skipping $mp because it is not mounted"
       continue
     fi
 
     fsroot=$(findmnt -no FSROOT -M "$mp" 2>/dev/null || true)
     if [ "$fsroot" != "/$name" ] || [ "$(findmnt -no UUID -M "$mp")" != "$UUID" ]; then
-      warn "$mp -> $fsroot, ожидался /$name — пропускаю"
+      warn "Skipping $mp because it is mounted from $fsroot. Expected /$name on the root filesystem."
       continue
     fi
 
     old="$TOP/$ROOTSUB$mp"
     if [ ! -d "$old" ]; then
-      info "нет каталога $old — пропускаю"
+      info "Skipping $old because the directory does not exist"
       continue
     fi
     check_tree "$old"
-    [ "$(stat -c %i "$old")" != 256 ] || die "$old является сабволумом"
+    [ "$(stat -c %i "$old")" != 256 ] || die "$old is a subvolume"
     if [ -z "$(ls -A "$old")" ]; then
-      info "$old уже пуст"
+      info "$old is already empty"
       continue
     fi
 
-    info "старое: $old ($(du -sh "$old" | cut -f1)), новое: $mp ($(du -sh "$mp" | cut -f1))"
+    info "Original: $old ($(du -sh "$old" | cut -f1)), current: $mp ($(du -sh "$mp" | cut -f1))"
     if [ "$ASSUME_YES" = 0 ]; then
-      read -r -p "Удалить содержимое? [y/N] " answer || true
+      read -r -p "Delete the contents? [y/N] " answer || true
       case "${answer:-}" in
         y|Y|yes|YES) ;;
-        *) info "пропускаю"; continue ;;
+        *) info "Skipping"; continue ;;
       esac
     fi
 
     if find "$old" -xdev -mindepth 1 -delete; then
-      info "очищено: $old"
+      info "Emptied $old"
     else
-      warn "не удалось полностью очистить $old (вложенные сабволумы?)"
+      warn "Could not completely empty $old. Check for nested subvolumes."
     fi
   done
 
-  info "готово"
+  info "Cleanup complete"
 }
 
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
-    die "запускать нужно от root (sudo bash $0 ...)"
+    die "Run as root (sudo bash $0 ...)"
   fi
 }
 
@@ -474,17 +474,17 @@ while [ $# -gt 0 ]; do
     --compress=*)   COMPRESS=${1#*=} ;;
     --snapshot)     SNAPSHOT=1 ;;
     -h|--help)      usage; exit 0 ;;
-    *)              die "неизвестный аргумент: $1 (см. --help)" ;;
+    *)              die "Unknown argument: $1 (see --help)" ;;
   esac
   shift
 done
 
 need_root
-[ -z "$COMPRESS" ] || [[ "$COMPRESS" =~ ^(zstd|zlib|lzo)(:[0-9]+)?$ ]] || die "недопустимый параметр compress"
+[ -z "$COMPRESS" ] || [[ "$COMPRESS" =~ ^(zstd|zlib|lzo)(:[0-9]+)?$ ]] || die "Invalid compression option"
 ensure_proc
 try_remount_rw
 exec 9>/etc/.add-btrfs-subvols.lock
-flock -n 9 || die "другой экземпляр скрипта уже работает"
+flock -n 9 || die "Another instance is already running"
 detect_systemd
 
 if [ "$CLEAN_OLD" = 1 ]; then
